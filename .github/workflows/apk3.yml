@@ -1,0 +1,1047 @@
+name: Gerar APK 3
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+      - name: Criar settings.gradle.kts
+        run: |
+          mkdir -p app/src/main/java/com/example/chatp2p
+          cat > settings.gradle.kts <<'FIM'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "ChatP2P"
+          include(":app")
+          FIM
+      - name: Criar build.gradle.kts
+        run: |
+          mkdir -p app/src/main/java/com/example/chatp2p
+          cat > build.gradle.kts <<'FIM'
+          plugins {
+              id("com.android.application") version "8.13.0" apply false
+              id("org.jetbrains.kotlin.android") version "2.2.20" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.2.20" apply false
+          }
+          FIM
+      - name: Criar gradle.properties
+        run: |
+          mkdir -p app/src/main/java/com/example/chatp2p
+          cat > gradle.properties <<'FIM'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          FIM
+      - name: Criar build.gradle.kts
+        run: |
+          mkdir -p app/src/main/java/com/example/chatp2p
+          cat > app/build.gradle.kts <<'FIM'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+          android {
+              namespace = "com.example.chatp2p"
+              compileSdk = 36
+              defaultConfig {
+                  applicationId = "com.example.chatp2p"
+                  minSdk = 24
+                  targetSdk = 36
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildFeatures { compose = true }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          }
+          kotlin { jvmToolchain(17) }
+          dependencies {
+              implementation("com.google.android.gms:play-services-nearby:19.3.0")
+              implementation(platform("com.google.firebase:firebase-bom:33.7.0"))
+              implementation("com.google.firebase:firebase-auth")
+              implementation("com.google.firebase:firebase-firestore")
+              implementation("io.github.webrtc-sdk:android:125.6422.06.1")
+              implementation(platform("androidx.compose:compose-bom:2025.09.00"))
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.activity:activity-compose:1.11.0")
+              implementation("androidx.core:core-ktx:1.17.0")
+          }
+          FIM
+      - name: Criar AndroidManifest.xml
+        run: |
+          mkdir -p app/src/main/java/com/example/chatp2p
+          cat > app/src/main/AndroidManifest.xml <<'FIM'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <!-- Wi-Fi (usado pela Nearby e para checar se o rádio está ligado) -->
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+
+              <!-- Bluetooth até o Android 11 -->
+              <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+
+              <!-- Android 12+ -->
+              <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+              <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+
+              <!-- Android 13+ -->
+              <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" />
+
+              <!-- No Android 12+, FINE só pode ser pedida junto com COARSE -->
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="Winter 2"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize"
+                      android:launchMode="singleTop">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".ChatService"
+                      android:exported="false"
+                      android:foregroundServiceType="connectedDevice|location" />
+              </application>
+          </manifest>
+          FIM
+      - name: Criar MainActivity.kt
+        run: |
+          mkdir -p app/src/main/java/com/example/chatp2p
+          cat > app/src/main/java/com/example/chatp2p/MainActivity.kt <<'FIM'
+          package com.example.chatp2p
+
+          import android.Manifest
+          import com.google.firebase.FirebaseApp
+          import com.google.firebase.FirebaseOptions
+          import com.google.firebase.auth.FirebaseAuth
+          import com.google.firebase.firestore.DocumentChange
+          import com.google.firebase.firestore.DocumentSnapshot
+          import com.google.firebase.firestore.FirebaseFirestore
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.pm.ServiceInfo
+          import android.os.IBinder
+          import androidx.core.app.NotificationChannelCompat
+          import androidx.core.app.NotificationCompat
+          import androidx.core.app.NotificationManagerCompat
+          import java.util.UUID
+          import org.json.JSONObject
+          import org.json.JSONArray
+          import androidx.compose.runtime.snapshots.SnapshotStateList
+          import androidx.compose.foundation.clickable
+          import androidx.activity.compose.BackHandler
+          import android.app.Application
+          import android.bluetooth.BluetoothManager
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.location.LocationManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.enableEdgeToEdge
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.activity.viewModels
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.lazy.rememberLazyListState
+          import androidx.compose.foundation.shape.CircleShape
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import androidx.core.content.ContextCompat
+          import androidx.lifecycle.AndroidViewModel
+          import com.google.android.gms.nearby.Nearby
+          import com.google.android.gms.nearby.connection.*
+
+          data class Mensagem(val texto: String, val enviada: Boolean)
+          data class Perto(val endpoint: String, val nome: String)
+
+          /** Conexões com várias pessoas e histórico salvo por pessoa. */
+          class ChatViewModel private constructor(private val app: Application) {
+              companion object {
+                  private var unico: ChatViewModel? = null
+                  fun get(app: Application): ChatViewModel =
+                      unico ?: ChatViewModel(app).also { unico = it }
+              }
+              var telaAberta = false
+              private val client = Nearby.getConnectionsClient(app)
+              private val serviceId = "com.example.chatp2p.SERVICE"
+              private val prefs = app.getSharedPreferences("perfil", Context.MODE_PRIVATE)
+              // O nome é único e identifica a pessoa na internet e no Bluetooth.
+              private val meuId get() = apelido.lowercase()
+              var apelido by mutableStateOf(prefs.getString("apelido", "") ?: "")
+              var nomeSalvo by mutableStateOf(prefs.getBoolean("registrado", false))
+                  private set
+              var visivel by mutableStateOf(false)
+                  private set
+              var aviso by mutableStateOf("")
+
+              val nomes = mutableStateMapOf<String, String>()
+              val conversas = mutableStateMapOf<String, SnapshotStateList<Mensagem>>()
+              val perto = mutableStateMapOf<String, Perto>()
+              val online = mutableStateMapOf<String, String>() // pessoa -> endpoint
+              val novas = mutableStateMapOf<String, Boolean>()
+              var aberta by mutableStateOf<String?>(null)
+
+              private val pendentes = mutableMapOf<String, String>() // endpoint -> pessoa
+              val uids = mutableStateMapOf<String, String>() // pessoa -> conta na internet
+
+              private val firebase = FirebaseApp.getApps(app).firstOrNull() ?: FirebaseApp.initializeApp(
+                  app,
+                  FirebaseOptions.Builder()
+                      .setProjectId("winter2-38269")
+                      .setApplicationId("1:13189614923:android:c3efbf74fc6e072b252cce")
+                      .setApiKey("AIzaSyCwkRrVSZdA5KNkv-LHz6F0gbhCfyc6R34")
+                      .build()
+              )
+              private val auth = FirebaseAuth.getInstance(firebase)
+              private val db = FirebaseFirestore.getInstance(firebase)
+              private var ouvindo = false
+              val ligacoes = Ligacoes(app, db) { avisarLigacao(it) }
+
+              private fun avisarLigacao(texto: String) {
+                  aviso = texto
+                  val n = notificacao(app, "mensagens", "Winter 2", texto).setAutoCancel(true).build()
+                  val gerente = NotificationManagerCompat.from(app)
+                  if (!telaAberta && gerente.areNotificationsEnabled()) gerente.notify(2, n)
+              }
+
+              fun ligar(pessoa: String) {
+                  val para = uids[pessoa] ?: return
+                  val eu = auth.currentUser?.uid ?: return
+                  ligacoes.ligar(nomes[pessoa] ?: pessoa, para, eu, meuId)
+              }
+
+              init {
+                  val salvo = JSONObject(prefs.getString("conversas", "{}") ?: "{}")
+                  salvo.keys().forEach { id ->
+                      val c = salvo.getJSONObject(id)
+                      nomes[id] = c.getString("n")
+                      val lista = mutableStateListOf<Mensagem>()
+                      val m = c.getJSONArray("m")
+                      for (i in 0 until m.length()) {
+                          val x = m.getJSONObject(i)
+                          lista.add(Mensagem(x.getString("t"), x.getBoolean("e")))
+                      }
+                      conversas[id] = lista
+                  }
+                  val u = JSONObject(prefs.getString("uids", "{}") ?: "{}")
+                  u.keys().forEach { uids[it] = u.getString(it) }
+                  if (nomeSalvo) ouvir()
+              }
+
+              private fun gravar() {
+                  val tudo = JSONObject()
+                  conversas.forEach { (id, lista) ->
+                      val m = JSONArray()
+                      lista.takeLast(500).forEach { m.put(JSONObject().put("t", it.texto).put("e", it.enviada)) }
+                      tudo.put(id, JSONObject().put("n", nomes[id] ?: "?").put("m", m))
+                  }
+                  val u = JSONObject()
+                  uids.forEach { (id, uid) -> u.put(id, uid) }
+                  prefs.edit().putString("conversas", tudo.toString()).putString("uids", u.toString()).apply()
+              }
+
+              /** Reserva o nome no servidor. Precisa de internet, só na primeira vez. */
+              fun salvarApelido() {
+                  val nome = apelido.trim().replace("|", "").replace("/", "")
+                  if (nomeSalvo || nome.length < 2) return
+                  val chave = nome.lowercase()
+                  aviso = "Registrando..."
+                  auth.signInAnonymously()
+                      .addOnSuccessListener { r ->
+                          val uid = r.user!!.uid
+                          db.batch()
+                              .set(db.collection("nomes").document(chave), mapOf("uid" to uid, "nome" to nome))
+                              .set(db.collection("usuarios").document(uid), mapOf("nome" to chave))
+                              .commit()
+                              .addOnSuccessListener {
+                                  prefs.edit().putString("apelido", nome).putBoolean("registrado", true).apply()
+                                  apelido = nome
+                                  nomeSalvo = true
+                                  aviso = ""
+                                  ouvir()
+                              }
+                              .addOnFailureListener { aviso = "Esse nome já existe. Escolha outro." }
+                      }
+                      .addOnFailureListener { aviso = "Sem registro: ${it.message}" }
+              }
+
+              fun buscar(texto: String) {
+                  val chave = texto.trim().lowercase().replace("/", "")
+                  if (chave.length < 2 || chave == meuId) return
+                  aviso = "Buscando..."
+                  db.collection("nomes").document(chave).get()
+                      .addOnSuccessListener { d ->
+                          if (guardarContato(chave, d)) {
+                              aviso = ""
+                              aberta = chave
+                          } else aviso = "Ninguém com esse nome."
+                      }
+                      .addOnFailureListener { aviso = "Busca precisa de internet." }
+              }
+
+              private fun guardarContato(chave: String, d: DocumentSnapshot): Boolean {
+                  val uid = d.getString("uid") ?: return false
+                  nomes[chave] = d.getString("nome") ?: chave
+                  uids[chave] = uid
+                  conversas.getOrPut(chave) { mutableStateListOf() }
+                  gravar()
+                  return true
+              }
+
+              /** Recebe o que chega pela internet e apaga do servidor. */
+              private fun ouvir() {
+                  val eu = auth.currentUser?.uid ?: return
+                  if (ouvindo) return
+                  ouvindo = true
+                  ligacoes.ouvir(eu)
+                  db.collection("mensagens").whereEqualTo("para", eu).addSnapshotListener { snap, erro ->
+                      if (erro != null) {
+                          aviso = "Erro na internet: ${erro.message}"
+                          return@addSnapshotListener
+                      }
+                      snap?.documentChanges
+                          ?.filter { it.type == DocumentChange.Type.ADDED }
+                          ?.sortedBy { it.document.getLong("hora") ?: 0L }
+                          ?.forEach { mudanca ->
+                              val d = mudanca.document
+                              val chave = d.getString("deNome") ?: return@forEach
+                              val texto = d.getString("texto") ?: return@forEach
+                              // Confere se o remetente é mesmo o dono do nome.
+                              db.collection("nomes").document(chave).get().addOnSuccessListener { n ->
+                                  if (n.getString("uid") == d.getString("de")) {
+                                      guardarContato(chave, n)
+                                      receber(chave, texto)
+                                  }
+                                  d.reference.delete()
+                              }
+                          }
+                  }
+              }
+
+              private fun receber(pessoa: String, texto: String) {
+                  conversas.getOrPut(pessoa) { mutableStateListOf() }.add(Mensagem(texto, false))
+                  if (aberta != pessoa) novas[pessoa] = true
+                  notificar(pessoa, texto)
+                  gravar()
+              }
+
+              private fun meuNome() = "$meuId|$apelido"
+
+              private fun registrar(nomeCompleto: String): String {
+                  val id = nomeCompleto.substringBefore("|")
+                  nomes[id] = nomeCompleto.substringAfter("|")
+                  return id
+              }
+
+              fun ficarVisivel() {
+                  limpar()
+                  aviso = ""
+                  visivel = true
+                  val adv = AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).setLowPower(true).build()
+                  client.startAdvertising(meuNome(), serviceId, conexao, adv)
+                      .addOnSuccessListener {
+                          if (visivel) ContextCompat.startForegroundService(app, Intent(app, ChatService::class.java))
+                      }
+                      .addOnFailureListener { falhou("Não foi possível ficar visível: ${it.message}") }
+                  val disc = DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).setLowPower(true).build()
+                  client.startDiscovery(serviceId, descoberta, disc)
+                      .addOnFailureListener { falhou("Não foi possível procurar: ${it.message}") }
+              }
+
+              fun parar() {
+                  limpar()
+              }
+
+              private fun limpar() {
+                  client.stopAdvertising()
+                  client.stopDiscovery()
+                  client.stopAllEndpoints()
+                  perto.clear()
+                  online.clear()
+                  pendentes.clear()
+                  visivel = false
+              }
+
+              private fun falhou(motivo: String) {
+                  parar()
+                  aviso = motivo
+              }
+
+              fun conectar(pessoa: String) {
+                  val alvo = perto[pessoa] ?: return
+                  if (pessoa in online) return
+                  aviso = "Conectando..."
+                  client.requestConnection(meuNome(), alvo.endpoint, conexao)
+                      .addOnFailureListener { aviso = "Não conectou. Toque em Conectar de novo." }
+              }
+
+              private val descoberta = object : EndpointDiscoveryCallback() {
+                  override fun onEndpointFound(id: String, info: DiscoveredEndpointInfo) {
+                      val pessoa = registrar(info.endpointName)
+                      perto[pessoa] = Perto(id, nomes[pessoa] ?: "?")
+                      // Contato conhecido reconecta sozinho (só um lado pede).
+                      if (pessoa in conversas && meuId < pessoa) conectar(pessoa)
+                  }
+
+                  override fun onEndpointLost(id: String) {
+                      perto.filterValues { it.endpoint == id }.keys.toList().forEach { perto.remove(it) }
+                  }
+              }
+
+              private val conexao = object : ConnectionLifecycleCallback() {
+                  override fun onConnectionInitiated(id: String, info: ConnectionInfo) {
+                      pendentes[id] = registrar(info.endpointName)
+                      client.acceptConnection(id, payloads)
+                  }
+
+                  override fun onConnectionResult(id: String, result: ConnectionResolution) {
+                      val pessoa = pendentes[id] ?: return
+                      if (result.status.isSuccess) {
+                          online[pessoa] = id
+                          conversas.getOrPut(pessoa) { mutableStateListOf() }
+                          aviso = ""
+                          gravar()
+                      } else {
+                          aviso = "Conexão falhou. Tente de novo."
+                      }
+                  }
+
+                  override fun onDisconnected(id: String) {
+                      online.filterValues { it == id }.keys.toList().forEach { online.remove(it) }
+                  }
+              }
+
+              private val payloads = object : PayloadCallback() {
+                  override fun onPayloadReceived(id: String, payload: Payload) {
+                      val bytes = payload.asBytes() ?: return
+                      val pessoa = pendentes[id] ?: return
+                      receber(pessoa, bytes.toString(Charsets.UTF_8))
+                  }
+
+                  override fun onPayloadTransferUpdate(id: String, update: PayloadTransferUpdate) = Unit
+              }
+
+              fun enviar(pessoa: String, texto: String) {
+                  val destino = online[pessoa]
+                  if (destino == null) {
+                      enviarPelaInternet(pessoa, texto)
+                      return
+                  }
+                  client.sendPayload(destino, Payload.fromBytes(texto.toByteArray(Charsets.UTF_8)))
+                      .addOnSuccessListener {
+                          conversas.getOrPut(pessoa) { mutableStateListOf() }.add(Mensagem(texto, true))
+                          gravar()
+                      }
+                      .addOnFailureListener { aviso = "Mensagem não enviada." }
+              }
+
+              private fun enviarPelaInternet(pessoa: String, texto: String) {
+                  val para = uids[pessoa] ?: return
+                  val eu = auth.currentUser?.uid ?: return
+                  // Sem internet, o Firebase segura a mensagem e envia quando ela voltar.
+                  db.collection("mensagens").add(
+                      mapOf("de" to eu, "para" to para, "deNome" to meuId,
+                          "texto" to texto, "hora" to System.currentTimeMillis())
+                  ).addOnFailureListener { aviso = "Mensagem não enviada: ${it.message}" }
+                  conversas.getOrPut(pessoa) { mutableStateListOf() }.add(Mensagem(texto, true))
+                  gravar()
+              }
+
+              private fun notificar(pessoa: String, texto: String) {
+                  if (telaAberta && aberta == pessoa) return
+                  val aviso = notificacao(app, "mensagens", nomes[pessoa] ?: "?", texto)
+                      .setAutoCancel(true).build()
+                  val gerente = NotificationManagerCompat.from(app)
+                  if (gerente.areNotificationsEnabled()) gerente.notify(pessoa.hashCode(), aviso)
+              }
+          }
+
+          class MainActivity : ComponentActivity() {
+              private val vm get() = ChatViewModel.get(application)
+
+              override fun onStart() {
+                  super.onStart()
+                  vm.telaAberta = true
+                  if (vm.nomeSalvo && temPermissoes(this)) {
+                      ContextCompat.startForegroundService(this, Intent(this, ChatService::class.java))
+                  }
+              }
+
+              override fun onStop() {
+                  vm.telaAberta = false
+                  super.onStop()
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  enableEdgeToEdge()
+                  setContent {
+                      MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFF00695C))) {
+                          TelaChat(vm)
+                      }
+                  }
+              }
+          }
+
+          /** Permissões de execução conforme a versão do Android. */
+          private fun permissoes(): Array<String> = buildList {
+              add(Manifest.permission.ACCESS_FINE_LOCATION)
+              add(Manifest.permission.ACCESS_COARSE_LOCATION)
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                  add(Manifest.permission.BLUETOOTH_SCAN)
+                  add(Manifest.permission.BLUETOOTH_ADVERTISE)
+                  add(Manifest.permission.BLUETOOTH_CONNECT)
+              }
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                  add(Manifest.permission.NEARBY_WIFI_DEVICES)
+                  add(Manifest.permission.POST_NOTIFICATIONS)
+              }
+          }.toTypedArray()
+
+          private fun temPermissoes(c: Context) = permissoes().filter { it != "android.permission.POST_NOTIFICATIONS" }.all {
+              ContextCompat.checkSelfPermission(c, it) == PackageManager.PERMISSION_GRANTED
+          }
+
+          /** Retorna a tela de ajustes a abrir se algum rádio estiver desligado. */
+          private fun ajusteNecessario(c: Context): Pair<String, String>? {
+              val bt = c.getSystemService(BluetoothManager::class.java).adapter
+              val gps = c.getSystemService(LocationManager::class.java)
+              return when {
+                  bt?.isEnabled != true -> "Ligue o Bluetooth." to Settings.ACTION_BLUETOOTH_SETTINGS
+                  Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && !gps.isLocationEnabled ->
+                      "Ligue a localização." to Settings.ACTION_LOCATION_SOURCE_SETTINGS
+                  else -> null
+              }
+          }
+
+          @Composable
+          fun TelaChat(vm: ChatViewModel) {
+              Column(Modifier.fillMaxSize().background(Color(0xFFECE5DD)).safeDrawingPadding()) {
+                  val pessoa = vm.aberta
+                  if (vm.ligacoes.estado != "") TelaLigacao(vm.ligacoes)
+                  else if (pessoa == null) Conversas(vm) else Conversa(vm, pessoa)
+              }
+          }
+
+          @Composable
+          fun ColumnScope.Conversas(vm: ChatViewModel) {
+              val context = LocalContext.current
+              var confirmar by remember { mutableStateOf(false) }
+              val pedir = rememberLauncherForActivityResult(
+                  ActivityResultContracts.RequestMultiplePermissions()
+              ) {
+                  vm.aviso = if (temPermissoes(context)) "" else "Permita as permissões nos ajustes do app."
+              }
+              LaunchedEffect(Unit) { if (!temPermissoes(context)) pedir.launch(permissoes()) }
+
+              Column(Modifier.fillMaxWidth().background(Color.White).padding(12.dp)) {
+                  Text("Winter 2", fontSize = 22.sp)
+                  if (!vm.nomeSalvo) {
+                      OutlinedTextField(
+                          value = vm.apelido,
+                          onValueChange = { vm.apelido = it.take(20) },
+                          label = { Text("Escolha seu nome") },
+                          singleLine = true,
+                          modifier = Modifier.fillMaxWidth()
+                      )
+                      Button(onClick = { confirmar = true }, enabled = vm.apelido.isNotBlank()) {
+                          Text("Salvar nome")
+                      }
+                  } else {
+                      Text("Seu nome: ${vm.apelido}")
+                      Button(
+                          onClick = {
+                              val ajuste = ajusteNecessario(context)
+                              when {
+                                  vm.visivel -> vm.parar()
+                                  !temPermissoes(context) -> pedir.launch(permissoes())
+                                  ajuste != null -> {
+                                      vm.aviso = ajuste.first
+                                      context.startActivity(Intent(ajuste.second))
+                                  }
+                                  else -> vm.ficarVisivel()
+                              }
+                          },
+                          modifier = Modifier.fillMaxWidth()
+                      ) { Text(if (vm.visivel) "Ficar invisível" else "Procurar / Ficar Visível") }
+                  }
+                  if (vm.aviso.isNotEmpty()) Text(vm.aviso, color = Color(0xFFB71C1C))
+              }
+              if (confirmar) {
+                  AlertDialog(
+                      onDismissRequest = { confirmar = false },
+                      title = { Text("Salvar \"${vm.apelido.trim()}\"?") },
+                      text = { Text("Depois não dá para mudar.") },
+                      confirmButton = {
+                          TextButton(onClick = { vm.salvarApelido(); confirmar = false }) { Text("Salvar") }
+                      },
+                      dismissButton = { TextButton(onClick = { confirmar = false }) { Text("Voltar") } }
+                  )
+              }
+
+              if (vm.nomeSalvo) {
+                  var busca by remember { mutableStateOf("") }
+                  Row(Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                      OutlinedTextField(
+                          value = busca,
+                          onValueChange = { busca = it.take(20) },
+                          placeholder = { Text("Pesquisar nome") },
+                          singleLine = true,
+                          modifier = Modifier.weight(1f)
+                      )
+                      Spacer(Modifier.width(8.dp))
+                      Button(onClick = { vm.buscar(busca) }) { Text("Buscar") }
+                  }
+              }
+
+              val pessoas = (vm.conversas.keys + vm.perto.keys).toSet().sortedBy { vm.nomes[it] }
+              LazyColumn(Modifier.weight(1f)) {
+                  items(pessoas) { id ->
+                      val situacao = when (id) {
+                          in vm.online -> "Bluetooth"
+                          in vm.perto -> "por perto"
+                          in vm.uids -> "internet"
+                          else -> "fora de alcance"
+                      }
+                      Column(
+                          Modifier.fillMaxWidth()
+                              .clickable {
+                                  vm.novas.remove(id)
+                                  vm.aberta = id
+                                  vm.conectar(id)
+                              }
+                              .padding(14.dp)
+                      ) {
+                          Text((vm.nomes[id] ?: "?") + if (vm.novas[id] == true) "  🟢 nova" else "", fontSize = 18.sp)
+                          val ultima = vm.conversas[id]?.lastOrNull()?.texto ?: ""
+                          Text("$situacao  $ultima", maxLines = 1, color = Color.DarkGray)
+                      }
+                      HorizontalDivider()
+                  }
+              }
+          }
+
+          @Composable
+          fun ColumnScope.Conversa(vm: ChatViewModel, pessoa: String) {
+              var texto by remember(pessoa) { mutableStateOf("") }
+              val lista = rememberLazyListState()
+              val mensagens: List<Mensagem> = vm.conversas[pessoa] ?: emptyList()
+              val conectado = pessoa in vm.online || pessoa in vm.uids
+              BackHandler { vm.aberta = null }
+              val microfone = comMicrofone()
+              LaunchedEffect(mensagens.size) {
+                  vm.novas.remove(pessoa)
+                  if (mensagens.isNotEmpty()) lista.animateScrollToItem(mensagens.lastIndex)
+              }
+
+              Column(Modifier.fillMaxWidth().background(Color.White).padding(8.dp)) {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      TextButton(onClick = { vm.aberta = null }) { Text("Voltar") }
+                      Text(vm.nomes[pessoa] ?: "?", fontSize = 18.sp, modifier = Modifier.weight(1f))
+                      if (pessoa in vm.online) Text("Bluetooth", color = Color(0xFF2E7D32))
+                      else if (pessoa in vm.perto) Button(onClick = { vm.conectar(pessoa) }) { Text("Conectar") }
+                      else Text(if (conectado) "internet" else "fora de alcance", color = Color.Gray)
+                      if (pessoa in vm.uids) {
+                          TextButton(onClick = { microfone { vm.ligar(pessoa) } }) { Text("Ligar") }
+                      }
+                  }
+                  if (vm.aviso.isNotEmpty()) Text(vm.aviso, color = Color(0xFFB71C1C))
+              }
+              LazyColumn(
+                  state = lista,
+                  modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp),
+                  verticalArrangement = Arrangement.spacedBy(6.dp),
+                  contentPadding = PaddingValues(vertical = 8.dp)
+              ) {
+                  items(mensagens) { Balao(it) }
+              }
+              Row(Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                  OutlinedTextField(
+                      value = texto,
+                      onValueChange = { texto = it.take(1000) },
+                      placeholder = { Text("Mensagem") },
+                      enabled = conectado,
+                      maxLines = 4,
+                      modifier = Modifier.weight(1f)
+                  )
+                  Spacer(Modifier.width(8.dp))
+                  Button(
+                      onClick = { vm.enviar(pessoa, texto.trim()); texto = "" },
+                      enabled = conectado && texto.isNotBlank()
+                  ) { Text("Enviar") }
+              }
+          }
+
+          @Composable
+          fun Balao(m: Mensagem) {
+              Box(
+                  Modifier.fillMaxWidth(),
+                  contentAlignment = if (m.enviada) Alignment.CenterEnd else Alignment.CenterStart
+              ) {
+                  Text(
+                      m.texto,
+                      color = Color.Black,
+                      modifier = Modifier
+                          .widthIn(max = 280.dp)
+                          .background(
+                              if (m.enviada) Color(0xFFDCF8C6) else Color.White,
+                              RoundedCornerShape(
+                                  topStart = 14.dp, topEnd = 14.dp,
+                                  bottomStart = if (m.enviada) 14.dp else 2.dp,
+                                  bottomEnd = if (m.enviada) 2.dp else 14.dp
+                              )
+                          )
+                          .padding(horizontal = 12.dp, vertical = 8.dp)
+                  )
+              }
+          }
+
+          private fun notificacao(c: Context, canal: String, titulo: String, texto: String): NotificationCompat.Builder {
+              val importancia = if (canal == "mensagens") NotificationManagerCompat.IMPORTANCE_HIGH
+              else NotificationManagerCompat.IMPORTANCE_LOW
+              NotificationManagerCompat.from(c).createNotificationChannel(
+                  NotificationChannelCompat.Builder(canal, importancia).setName(canal).build()
+              )
+              val abrir = PendingIntent.getActivity(
+                  c, 0, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+              )
+              return NotificationCompat.Builder(c, canal)
+                  .setSmallIcon(android.R.drawable.stat_notify_chat)
+                  .setContentTitle(titulo)
+                  .setContentText(texto)
+                  .setContentIntent(abrir)
+          }
+
+          /** Mantém o app ativo fora da tela, com um aviso fixo. */
+          class ChatService : Service() {
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val aviso = notificacao(this, "fundo", "Winter 2 está ativo", "Recebendo mensagens").build()
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      startForeground(
+                          1, aviso,
+                          ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                              ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                      )
+                  } else {
+                      startForeground(1, aviso)
+                  }
+                  return START_NOT_STICKY
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
+          FIM
+      - name: Criar Ligacao.kt
+        run: |
+          cat > app/src/main/java/com/example/chatp2p/Ligacao.kt <<'FIM'
+          package com.example.chatp2p
+
+          import android.Manifest
+          import android.app.Application
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.media.AudioManager
+          import android.os.Handler
+          import android.os.Looper
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import androidx.core.content.ContextCompat
+          import com.google.firebase.firestore.DocumentChange
+          import com.google.firebase.firestore.DocumentReference
+          import com.google.firebase.firestore.FirebaseFirestore
+          import com.google.firebase.firestore.ListenerRegistration
+          import org.webrtc.*
+
+          /** Ligação de voz: o Firestore combina a chamada, o WebRTC leva o áudio. */
+          class Ligacoes(
+              private val app: Application,
+              private val db: FirebaseFirestore,
+              private val avisar: (String) -> Unit
+          ) {
+              var estado by mutableStateOf("") // "", chamando, recebendo, conectando, em ligação
+                  private set
+              var com by mutableStateOf("")
+                  private set
+              var vivaVoz by mutableStateOf(false)
+                  private set
+
+              private val handler = Handler(Looper.getMainLooper())
+              private val fabrica by lazy {
+                  PeerConnectionFactory.initialize(
+                      PeerConnectionFactory.InitializationOptions.builder(app).createInitializationOptions()
+                  )
+                  PeerConnectionFactory.builder().createPeerConnectionFactory()
+              }
+              private var pc: PeerConnection? = null
+              private var fonte: AudioSource? = null
+              private var ref: DocumentReference? = null
+              private var escuta: ListenerRegistration? = null
+              private var oferta = ""
+              private var enviarSdp: (() -> Unit)? = null
+
+              fun ouvir(eu: String) {
+                  db.collection("chamadas").whereEqualTo("para", eu).addSnapshotListener { snap, _ ->
+                      snap?.documentChanges?.filter { it.type == DocumentChange.Type.ADDED }?.forEach { m ->
+                          val d = m.document
+                          val idade = System.currentTimeMillis() - (d.getLong("hora") ?: 0L)
+                          val chave = d.getString("deNome")
+                          if (idade > 60_000 || chave == null) {
+                              d.reference.delete()
+                              return@forEach
+                          }
+                          // Confere se quem liga é mesmo o dono do nome.
+                          db.collection("nomes").document(chave).get().addOnSuccessListener { n ->
+                              if (n.getString("uid") != d.getString("de") || estado != "") {
+                                  d.reference.delete()
+                              } else {
+                                  com = n.getString("nome") ?: chave
+                                  oferta = d.getString("oferta") ?: ""
+                                  ref = d.reference
+                                  estado = "recebendo"
+                                  avisar("$com está ligando")
+                                  acompanhar(d.reference)
+                              }
+                          }
+                      }
+                  }
+              }
+
+              fun ligar(nome: String, para: String, eu: String, meuNome: String) {
+                  if (estado != "") return
+                  com = nome
+                  estado = "chamando"
+                  val doc = db.collection("chamadas").document()
+                  ref = doc
+                  val conexao = preparar() ?: return desligar()
+                  conexao.createOffer(sdp { oferta ->
+                      enviarSdp = {
+                          doc.set(
+                              mapOf("de" to eu, "para" to para, "deNome" to meuNome,
+                                  "oferta" to conexao.localDescription.description,
+                                  "hora" to System.currentTimeMillis())
+                          ).addOnSuccessListener { if (ref == doc) acompanhar(doc) }
+                              .addOnFailureListener { desligar() }
+                      }
+                      aplicarLocal(conexao, oferta)
+                  }, MediaConstraints())
+                  handler.postDelayed({ if (estado == "chamando") desligar() }, 45_000)
+              }
+
+              fun atender() {
+                  val doc = ref ?: return
+                  estado = "conectando"
+                  val conexao = preparar() ?: return desligar()
+                  conexao.setRemoteDescription(sdp {}.apply {
+                      aoAplicar = {
+                          conexao.createAnswer(sdp { resposta ->
+                              enviarSdp = {
+                                  doc.update("resposta", conexao.localDescription.description)
+                                  estado = "em ligação"
+                              }
+                              aplicarLocal(conexao, resposta)
+                          }, MediaConstraints())
+                      }
+                  }, SessionDescription(SessionDescription.Type.OFFER, oferta))
+              }
+
+              fun desligar() {
+                  ref?.delete()
+                  fechar()
+              }
+
+              fun alternarVivaVoz() {
+                  vivaVoz = !vivaVoz
+                  @Suppress("DEPRECATION")
+                  audio().isSpeakerphoneOn = vivaVoz
+              }
+
+              private fun audio() = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+              private fun acompanhar(doc: DocumentReference) {
+                  escuta = doc.addSnapshotListener { d, _ ->
+                      if (d == null) return@addSnapshotListener
+                      if (!d.exists()) {
+                          if (!d.metadata.isFromCache) fechar() // o outro desligou
+                          return@addSnapshotListener
+                      }
+                      val resposta = d.getString("resposta")
+                      if (estado == "chamando" && resposta != null) {
+                          estado = "em ligação"
+                          pc?.setRemoteDescription(
+                              sdp {}, SessionDescription(SessionDescription.Type.ANSWER, resposta)
+                          )
+                      }
+                  }
+              }
+
+              private fun preparar(): PeerConnection? {
+                  audio().mode = AudioManager.MODE_IN_COMMUNICATION
+                  val stun = PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
+                  val conexao = fabrica.createPeerConnection(
+                      PeerConnection.RTCConfiguration(listOf(stun)), observador
+                  ) ?: return null
+                  fonte = fabrica.createAudioSource(MediaConstraints())
+                  conexao.addTrack(fabrica.createAudioTrack("voz", fonte), listOf("chamada"))
+                  pc = conexao
+                  return conexao
+              }
+
+              private fun aplicarLocal(conexao: PeerConnection, desc: SessionDescription) {
+                  conexao.setLocalDescription(sdp {}, desc)
+                  // Espera juntar os endereços de rede; no máximo 3 segundos.
+                  handler.postDelayed({ publicar() }, 3000)
+              }
+
+              private fun publicar() {
+                  val acao = enviarSdp ?: return
+                  enviarSdp = null
+                  acao()
+              }
+
+              private fun fechar() {
+                  handler.removeCallbacksAndMessages(null)
+                  escuta?.remove()
+                  escuta = null
+                  enviarSdp = null
+                  ref = null
+                  pc?.dispose()
+                  pc = null
+                  fonte?.dispose()
+                  fonte = null
+                  audio().mode = AudioManager.MODE_NORMAL
+                  vivaVoz = false
+                  estado = ""
+              }
+
+              /** Os avisos do WebRTC chegam em outra thread; voltamos para a principal. */
+              private open inner class Sdp(private val criado: (SessionDescription) -> Unit) : SdpObserver {
+                  var aoAplicar: () -> Unit = {}
+                  override fun onCreateSuccess(d: SessionDescription) {
+                      handler.post { if (pc != null) criado(d) }
+                  }
+                  override fun onSetSuccess() {
+                      handler.post { if (pc != null) aoAplicar() }
+                  }
+                  override fun onCreateFailure(e: String?) { handler.post { desligar() } }
+                  override fun onSetFailure(e: String?) { handler.post { desligar() } }
+              }
+
+              private fun sdp(criado: (SessionDescription) -> Unit) = Sdp(criado)
+
+              private val observador = object : PeerConnection.Observer {
+                  override fun onIceGatheringChange(s: PeerConnection.IceGatheringState) {
+                      if (s == PeerConnection.IceGatheringState.COMPLETE) handler.post { publicar() }
+                  }
+                  override fun onIceConnectionChange(s: PeerConnection.IceConnectionState) {
+                      if (s == PeerConnection.IceConnectionState.FAILED) handler.post {
+                          avisar("A ligação não conectou nesta rede.")
+                          desligar()
+                      }
+                  }
+                  override fun onSignalingChange(s: PeerConnection.SignalingState) {}
+                  override fun onIceConnectionReceivingChange(b: Boolean) {}
+                  override fun onIceCandidate(c: IceCandidate) {}
+                  override fun onIceCandidatesRemoved(c: Array<out IceCandidate>) {}
+                  override fun onAddStream(s: MediaStream) {}
+                  override fun onRemoveStream(s: MediaStream) {}
+                  override fun onDataChannel(c: DataChannel) {}
+                  override fun onRenegotiationNeeded() {}
+              }
+          }
+
+          /** Devolve uma função que pede o microfone (se preciso) e depois executa a ação. */
+          @Composable
+          fun comMicrofone(): (() -> Unit) -> Unit {
+              val context = LocalContext.current
+              var depois by remember { mutableStateOf<(() -> Unit)?>(null) }
+              val pedir = rememberLauncherForActivityResult(
+                  ActivityResultContracts.RequestPermission()
+              ) { ok -> if (ok) depois?.invoke() }
+              return { acao ->
+                  val ok = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                      PackageManager.PERMISSION_GRANTED
+                  if (ok) acao() else {
+                      depois = acao
+                      pedir.launch(Manifest.permission.RECORD_AUDIO)
+                  }
+              }
+          }
+
+          @Composable
+          fun TelaLigacao(l: Ligacoes) {
+              val microfone = comMicrofone()
+              Column(
+                  Modifier.fillMaxSize().padding(32.dp),
+                  verticalArrangement = Arrangement.Center,
+                  horizontalAlignment = Alignment.CenterHorizontally
+              ) {
+                  Text(l.com, fontSize = 28.sp)
+                  Text(l.estado)
+                  Spacer(Modifier.height(32.dp))
+                  if (l.estado == "recebendo") Button(onClick = { microfone { l.atender() } }) { Text("Atender") }
+                  if (l.estado == "em ligação") OutlinedButton(onClick = { l.alternarVivaVoz() }) {
+                      Text(if (l.vivaVoz) "Desligar viva-voz" else "Viva-voz")
+                  }
+                  Button(onClick = { l.desligar() }) {
+                      Text(if (l.estado == "recebendo") "Recusar" else "Desligar")
+                  }
+              }
+          }
+          FIM
+      - name: Compilar
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ChatP2P-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
