@@ -68,6 +68,7 @@ jobs:
               implementation(platform("com.google.firebase:firebase-bom:33.7.0"))
               implementation("com.google.firebase:firebase-auth")
               implementation("com.google.firebase:firebase-firestore")
+              implementation("io.github.webrtc-sdk:android:125.6422.06.1")
               implementation(platform("androidx.compose:compose-bom:2025.09.00"))
               implementation("androidx.compose.ui:ui")
               implementation("androidx.compose.material3:material3")
@@ -84,6 +85,9 @@ jobs:
 
               <!-- Wi-Fi (usado pela Nearby e para checar se o rádio está ligado) -->
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
               <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
               <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
 
@@ -234,6 +238,20 @@ jobs:
               private val auth = FirebaseAuth.getInstance(firebase)
               private val db = FirebaseFirestore.getInstance(firebase)
               private var ouvindo = false
+              val ligacoes = Ligacoes(app, db) { avisarLigacao(it) }
+
+              private fun avisarLigacao(texto: String) {
+                  aviso = texto
+                  val n = notificacao(app, "mensagens", "Winter 2", texto).setAutoCancel(true).build()
+                  val gerente = NotificationManagerCompat.from(app)
+                  if (!telaAberta && gerente.areNotificationsEnabled()) gerente.notify(2, n)
+              }
+
+              fun ligar(pessoa: String) {
+                  val para = uids[pessoa] ?: return
+                  val eu = auth.currentUser?.uid ?: return
+                  ligacoes.ligar(nomes[pessoa] ?: pessoa, para, eu, meuId)
+              }
 
               init {
                   val salvo = JSONObject(prefs.getString("conversas", "{}") ?: "{}")
@@ -318,9 +336,9 @@ jobs:
                   val eu = auth.currentUser?.uid ?: return
                   if (ouvindo) return
                   ouvindo = true
+                  ligacoes.ouvir(eu)
                   db.collection("mensagens").whereEqualTo("para", eu).addSnapshotListener { snap, erro ->
                       if (erro != null) {
-                          ouvindo = false
                           aviso = "Erro na internet: ${erro.message}"
                           return@addSnapshotListener
                       }
@@ -543,7 +561,8 @@ jobs:
           fun TelaChat(vm: ChatViewModel) {
               Column(Modifier.fillMaxSize().background(Color(0xFFECE5DD)).safeDrawingPadding()) {
                   val pessoa = vm.aberta
-                  if (pessoa == null) Conversas(vm) else Conversa(vm, pessoa)
+                  if (vm.ligacoes.estado != "") TelaLigacao(vm.ligacoes)
+                  else if (pessoa == null) Conversas(vm) else Conversa(vm, pessoa)
               }
           }
 
@@ -652,6 +671,7 @@ jobs:
               val mensagens: List<Mensagem> = vm.conversas[pessoa] ?: emptyList()
               val conectado = pessoa in vm.online || pessoa in vm.uids
               BackHandler { vm.aberta = null }
+              val microfone = comMicrofone()
               LaunchedEffect(mensagens.size) {
                   vm.novas.remove(pessoa)
                   if (mensagens.isNotEmpty()) lista.animateScrollToItem(mensagens.lastIndex)
@@ -664,6 +684,9 @@ jobs:
                       if (pessoa in vm.online) Text("Bluetooth", color = Color(0xFF2E7D32))
                       else if (pessoa in vm.perto) Button(onClick = { vm.conectar(pessoa) }) { Text("Conectar") }
                       else Text(if (conectado) "internet" else "fora de alcance", color = Color.Gray)
+                      if (pessoa in vm.uids) {
+                          TextButton(onClick = { microfone { vm.ligar(pessoa) } }) { Text("Ligar") }
+                      }
                   }
                   if (vm.aviso.isNotEmpty()) Text(vm.aviso, color = Color(0xFFB71C1C))
               }
@@ -749,6 +772,271 @@ jobs:
               }
 
               override fun onBind(intent: Intent?): IBinder? = null
+          }
+          FIM
+      - name: Criar Ligacao.kt
+        run: |
+          cat > app/src/main/java/com/example/chatp2p/Ligacao.kt <<'FIM'
+          package com.example.chatp2p
+
+          import android.Manifest
+          import android.app.Application
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.media.AudioManager
+          import android.os.Handler
+          import android.os.Looper
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import androidx.core.content.ContextCompat
+          import com.google.firebase.firestore.DocumentChange
+          import com.google.firebase.firestore.DocumentReference
+          import com.google.firebase.firestore.FirebaseFirestore
+          import com.google.firebase.firestore.ListenerRegistration
+          import org.webrtc.*
+
+          /** Ligação de voz: o Firestore combina a chamada, o WebRTC leva o áudio. */
+          class Ligacoes(
+              private val app: Application,
+              private val db: FirebaseFirestore,
+              private val avisar: (String) -> Unit
+          ) {
+              var estado by mutableStateOf("") // "", chamando, recebendo, conectando, em ligação
+                  private set
+              var com by mutableStateOf("")
+                  private set
+              var vivaVoz by mutableStateOf(false)
+                  private set
+
+              private val handler = Handler(Looper.getMainLooper())
+              private val fabrica by lazy {
+                  PeerConnectionFactory.initialize(
+                      PeerConnectionFactory.InitializationOptions.builder(app).createInitializationOptions()
+                  )
+                  PeerConnectionFactory.builder().createPeerConnectionFactory()
+              }
+              private var pc: PeerConnection? = null
+              private var fonte: AudioSource? = null
+              private var ref: DocumentReference? = null
+              private var escuta: ListenerRegistration? = null
+              private var oferta = ""
+              private var enviarSdp: (() -> Unit)? = null
+
+              fun ouvir(eu: String) {
+                  db.collection("chamadas").whereEqualTo("para", eu).addSnapshotListener { snap, _ ->
+                      snap?.documentChanges?.filter { it.type == DocumentChange.Type.ADDED }?.forEach { m ->
+                          val d = m.document
+                          val idade = System.currentTimeMillis() - (d.getLong("hora") ?: 0L)
+                          val chave = d.getString("deNome")
+                          if (idade > 60_000 || chave == null) {
+                              d.reference.delete()
+                              return@forEach
+                          }
+                          // Confere se quem liga é mesmo o dono do nome.
+                          db.collection("nomes").document(chave).get().addOnSuccessListener { n ->
+                              if (n.getString("uid") != d.getString("de") || estado != "") {
+                                  d.reference.delete()
+                              } else {
+                                  com = n.getString("nome") ?: chave
+                                  oferta = d.getString("oferta") ?: ""
+                                  ref = d.reference
+                                  estado = "recebendo"
+                                  avisar("$com está ligando")
+                                  acompanhar(d.reference)
+                              }
+                          }
+                      }
+                  }
+              }
+
+              fun ligar(nome: String, para: String, eu: String, meuNome: String) {
+                  if (estado != "") return
+                  com = nome
+                  estado = "chamando"
+                  val doc = db.collection("chamadas").document()
+                  ref = doc
+                  val conexao = preparar() ?: return desligar()
+                  conexao.createOffer(sdp { oferta ->
+                      enviarSdp = {
+                          doc.set(
+                              mapOf("de" to eu, "para" to para, "deNome" to meuNome,
+                                  "oferta" to conexao.localDescription.description,
+                                  "hora" to System.currentTimeMillis())
+                          ).addOnSuccessListener { if (ref == doc) acompanhar(doc) }
+                              .addOnFailureListener { desligar() }
+                      }
+                      aplicarLocal(conexao, oferta)
+                  }, MediaConstraints())
+                  handler.postDelayed({ if (estado == "chamando") desligar() }, 45_000)
+              }
+
+              fun atender() {
+                  val doc = ref ?: return
+                  estado = "conectando"
+                  val conexao = preparar() ?: return desligar()
+                  conexao.setRemoteDescription(sdp {}.apply {
+                      aoAplicar = {
+                          conexao.createAnswer(sdp { resposta ->
+                              enviarSdp = {
+                                  doc.update("resposta", conexao.localDescription.description)
+                                  estado = "em ligação"
+                              }
+                              aplicarLocal(conexao, resposta)
+                          }, MediaConstraints())
+                      }
+                  }, SessionDescription(SessionDescription.Type.OFFER, oferta))
+              }
+
+              fun desligar() {
+                  ref?.delete()
+                  fechar()
+              }
+
+              fun alternarVivaVoz() {
+                  vivaVoz = !vivaVoz
+                  @Suppress("DEPRECATION")
+                  audio().isSpeakerphoneOn = vivaVoz
+              }
+
+              private fun audio() = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+              private fun acompanhar(doc: DocumentReference) {
+                  escuta = doc.addSnapshotListener { d, _ ->
+                      if (d == null) return@addSnapshotListener
+                      if (!d.exists()) {
+                          if (!d.metadata.isFromCache) fechar() // o outro desligou
+                          return@addSnapshotListener
+                      }
+                      val resposta = d.getString("resposta")
+                      if (estado == "chamando" && resposta != null) {
+                          estado = "em ligação"
+                          pc?.setRemoteDescription(
+                              sdp {}, SessionDescription(SessionDescription.Type.ANSWER, resposta)
+                          )
+                      }
+                  }
+              }
+
+              private fun preparar(): PeerConnection? {
+                  audio().mode = AudioManager.MODE_IN_COMMUNICATION
+                  val stun = PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
+                  val conexao = fabrica.createPeerConnection(
+                      PeerConnection.RTCConfiguration(listOf(stun)), observador
+                  ) ?: return null
+                  fonte = fabrica.createAudioSource(MediaConstraints())
+                  conexao.addTrack(fabrica.createAudioTrack("voz", fonte), listOf("chamada"))
+                  pc = conexao
+                  return conexao
+              }
+
+              private fun aplicarLocal(conexao: PeerConnection, desc: SessionDescription) {
+                  conexao.setLocalDescription(sdp {}, desc)
+                  // Espera juntar os endereços de rede; no máximo 3 segundos.
+                  handler.postDelayed({ publicar() }, 3000)
+              }
+
+              private fun publicar() {
+                  val acao = enviarSdp ?: return
+                  enviarSdp = null
+                  acao()
+              }
+
+              private fun fechar() {
+                  handler.removeCallbacksAndMessages(null)
+                  escuta?.remove()
+                  escuta = null
+                  enviarSdp = null
+                  ref = null
+                  pc?.dispose()
+                  pc = null
+                  fonte?.dispose()
+                  fonte = null
+                  audio().mode = AudioManager.MODE_NORMAL
+                  vivaVoz = false
+                  estado = ""
+              }
+
+              /** Os avisos do WebRTC chegam em outra thread; voltamos para a principal. */
+              private open inner class Sdp(private val criado: (SessionDescription) -> Unit) : SdpObserver {
+                  var aoAplicar: () -> Unit = {}
+                  override fun onCreateSuccess(d: SessionDescription) {
+                      handler.post { if (pc != null) criado(d) }
+                  }
+                  override fun onSetSuccess() {
+                      handler.post { if (pc != null) aoAplicar() }
+                  }
+                  override fun onCreateFailure(e: String?) { handler.post { desligar() } }
+                  override fun onSetFailure(e: String?) { handler.post { desligar() } }
+              }
+
+              private fun sdp(criado: (SessionDescription) -> Unit) = Sdp(criado)
+
+              private val observador = object : PeerConnection.Observer {
+                  override fun onIceGatheringChange(s: PeerConnection.IceGatheringState) {
+                      if (s == PeerConnection.IceGatheringState.COMPLETE) handler.post { publicar() }
+                  }
+                  override fun onIceConnectionChange(s: PeerConnection.IceConnectionState) {
+                      if (s == PeerConnection.IceConnectionState.FAILED) handler.post {
+                          avisar("A ligação não conectou nesta rede.")
+                          desligar()
+                      }
+                  }
+                  override fun onSignalingChange(s: PeerConnection.SignalingState) {}
+                  override fun onIceConnectionReceivingChange(b: Boolean) {}
+                  override fun onIceCandidate(c: IceCandidate) {}
+                  override fun onIceCandidatesRemoved(c: Array<out IceCandidate>) {}
+                  override fun onAddStream(s: MediaStream) {}
+                  override fun onRemoveStream(s: MediaStream) {}
+                  override fun onDataChannel(c: DataChannel) {}
+                  override fun onRenegotiationNeeded() {}
+              }
+          }
+
+          /** Devolve uma função que pede o microfone (se preciso) e depois executa a ação. */
+          @Composable
+          fun comMicrofone(): (() -> Unit) -> Unit {
+              val context = LocalContext.current
+              var depois by remember { mutableStateOf<(() -> Unit)?>(null) }
+              val pedir = rememberLauncherForActivityResult(
+                  ActivityResultContracts.RequestPermission()
+              ) { ok -> if (ok) depois?.invoke() }
+              return { acao ->
+                  val ok = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                      PackageManager.PERMISSION_GRANTED
+                  if (ok) acao() else {
+                      depois = acao
+                      pedir.launch(Manifest.permission.RECORD_AUDIO)
+                  }
+              }
+          }
+
+          @Composable
+          fun TelaLigacao(l: Ligacoes) {
+              val microfone = comMicrofone()
+              Column(
+                  Modifier.fillMaxSize().padding(32.dp),
+                  verticalArrangement = Arrangement.Center,
+                  horizontalAlignment = Alignment.CenterHorizontally
+              ) {
+                  Text(l.com, fontSize = 28.sp)
+                  Text(l.estado)
+                  Spacer(Modifier.height(32.dp))
+                  if (l.estado == "recebendo") Button(onClick = { microfone { l.atender() } }) { Text("Atender") }
+                  if (l.estado == "em ligação") OutlinedButton(onClick = { l.alternarVivaVoz() }) {
+                      Text(if (l.vivaVoz) "Desligar viva-voz" else "Viva-voz")
+                  }
+                  Button(onClick = { l.desligar() }) {
+                      Text(if (l.estado == "recebendo") "Recusar" else "Desligar")
+                  }
+              }
           }
           FIM
       - name: Compilar
