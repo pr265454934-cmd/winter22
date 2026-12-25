@@ -65,6 +65,9 @@ jobs:
           kotlin { jvmToolchain(17) }
           dependencies {
               implementation("com.google.android.gms:play-services-nearby:19.3.0")
+              implementation(platform("com.google.firebase:firebase-bom:33.7.0"))
+              implementation("com.google.firebase:firebase-auth")
+              implementation("com.google.firebase:firebase-firestore")
               implementation(platform("androidx.compose:compose-bom:2025.09.00"))
               implementation("androidx.compose.ui:ui")
               implementation("androidx.compose.material3:material3")
@@ -80,6 +83,7 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
               <!-- Wi-Fi (usado pela Nearby e para checar se o rádio está ligado) -->
+              <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
               <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
 
@@ -132,6 +136,12 @@ jobs:
           package com.example.chatp2p
 
           import android.Manifest
+          import com.google.firebase.FirebaseApp
+          import com.google.firebase.FirebaseOptions
+          import com.google.firebase.auth.FirebaseAuth
+          import com.google.firebase.firestore.DocumentChange
+          import com.google.firebase.firestore.DocumentSnapshot
+          import com.google.firebase.firestore.FirebaseFirestore
           import android.app.PendingIntent
           import android.app.Service
           import android.content.pm.ServiceInfo
@@ -194,12 +204,10 @@ jobs:
               private val client = Nearby.getConnectionsClient(app)
               private val serviceId = "com.example.chatp2p.SERVICE"
               private val prefs = app.getSharedPreferences("perfil", Context.MODE_PRIVATE)
-              // Identificador fixo deste celular, para reconhecer cada contato depois.
-              private val meuId = prefs.getString("id", null)
-                  ?: UUID.randomUUID().toString().take(8).also { prefs.edit().putString("id", it).apply() }
-
+              // O nome é único e identifica a pessoa na internet e no Bluetooth.
+              private val meuId get() = apelido.lowercase()
               var apelido by mutableStateOf(prefs.getString("apelido", "") ?: "")
-              var nomeSalvo by mutableStateOf(apelido.isNotEmpty())
+              var nomeSalvo by mutableStateOf(prefs.getBoolean("registrado", false))
                   private set
               var visivel by mutableStateOf(false)
                   private set
@@ -213,6 +221,19 @@ jobs:
               var aberta by mutableStateOf<String?>(null)
 
               private val pendentes = mutableMapOf<String, String>() // endpoint -> pessoa
+              val uids = mutableStateMapOf<String, String>() // pessoa -> conta na internet
+
+              private val firebase = FirebaseApp.getApps(app).firstOrNull() ?: FirebaseApp.initializeApp(
+                  app,
+                  FirebaseOptions.Builder()
+                      .setProjectId("winter2-38269")
+                      .setApplicationId("1:13189614923:android:c3efbf74fc6e072b252cce")
+                      .setApiKey("AIzaSyCwkRrVSZdA5KNkv-LHz6F0gbhCfyc6R34")
+                      .build()
+              )
+              private val auth = FirebaseAuth.getInstance(firebase)
+              private val db = FirebaseFirestore.getInstance(firebase)
+              private var ouvindo = false
 
               init {
                   val salvo = JSONObject(prefs.getString("conversas", "{}") ?: "{}")
@@ -227,6 +248,9 @@ jobs:
                       }
                       conversas[id] = lista
                   }
+                  val u = JSONObject(prefs.getString("uids", "{}") ?: "{}")
+                  u.keys().forEach { uids[it] = u.getString(it) }
+                  if (nomeSalvo) ouvir()
               }
 
               private fun gravar() {
@@ -236,15 +260,94 @@ jobs:
                       lista.takeLast(500).forEach { m.put(JSONObject().put("t", it.texto).put("e", it.enviada)) }
                       tudo.put(id, JSONObject().put("n", nomes[id] ?: "?").put("m", m))
                   }
-                  prefs.edit().putString("conversas", tudo.toString()).apply()
+                  val u = JSONObject()
+                  uids.forEach { (id, uid) -> u.put(id, uid) }
+                  prefs.edit().putString("conversas", tudo.toString()).putString("uids", u.toString()).apply()
               }
 
+              /** Reserva o nome no servidor. Precisa de internet, só na primeira vez. */
               fun salvarApelido() {
-                  val nome = apelido.trim().replace("|", "")
-                  if (nomeSalvo || nome.isEmpty()) return
-                  prefs.edit().putString("apelido", nome).apply()
-                  apelido = nome
-                  nomeSalvo = true
+                  val nome = apelido.trim().replace("|", "").replace("/", "")
+                  if (nomeSalvo || nome.length < 2) return
+                  val chave = nome.lowercase()
+                  aviso = "Registrando..."
+                  auth.signInAnonymously()
+                      .addOnSuccessListener { r ->
+                          val uid = r.user!!.uid
+                          db.batch()
+                              .set(db.collection("nomes").document(chave), mapOf("uid" to uid, "nome" to nome))
+                              .set(db.collection("usuarios").document(uid), mapOf("nome" to chave))
+                              .commit()
+                              .addOnSuccessListener {
+                                  prefs.edit().putString("apelido", nome).putBoolean("registrado", true).apply()
+                                  apelido = nome
+                                  nomeSalvo = true
+                                  aviso = ""
+                                  ouvir()
+                              }
+                              .addOnFailureListener { aviso = "Esse nome já existe. Escolha outro." }
+                      }
+                      .addOnFailureListener { aviso = "Sem registro: ${it.message}" }
+              }
+
+              fun buscar(texto: String) {
+                  val chave = texto.trim().lowercase().replace("/", "")
+                  if (chave.length < 2 || chave == meuId) return
+                  aviso = "Buscando..."
+                  db.collection("nomes").document(chave).get()
+                      .addOnSuccessListener { d ->
+                          if (guardarContato(chave, d)) {
+                              aviso = ""
+                              aberta = chave
+                          } else aviso = "Ninguém com esse nome."
+                      }
+                      .addOnFailureListener { aviso = "Busca precisa de internet." }
+              }
+
+              private fun guardarContato(chave: String, d: DocumentSnapshot): Boolean {
+                  val uid = d.getString("uid") ?: return false
+                  nomes[chave] = d.getString("nome") ?: chave
+                  uids[chave] = uid
+                  conversas.getOrPut(chave) { mutableStateListOf() }
+                  gravar()
+                  return true
+              }
+
+              /** Recebe o que chega pela internet e apaga do servidor. */
+              private fun ouvir() {
+                  val eu = auth.currentUser?.uid ?: return
+                  if (ouvindo) return
+                  ouvindo = true
+                  db.collection("mensagens").whereEqualTo("para", eu).addSnapshotListener { snap, erro ->
+                      if (erro != null) {
+                          ouvindo = false
+                          aviso = "Erro na internet: ${erro.message}"
+                          return@addSnapshotListener
+                      }
+                      snap?.documentChanges
+                          ?.filter { it.type == DocumentChange.Type.ADDED }
+                          ?.sortedBy { it.document.getLong("hora") ?: 0L }
+                          ?.forEach { mudanca ->
+                              val d = mudanca.document
+                              val chave = d.getString("deNome") ?: return@forEach
+                              val texto = d.getString("texto") ?: return@forEach
+                              // Confere se o remetente é mesmo o dono do nome.
+                              db.collection("nomes").document(chave).get().addOnSuccessListener { n ->
+                                  if (n.getString("uid") == d.getString("de")) {
+                                      guardarContato(chave, n)
+                                      receber(chave, texto)
+                                  }
+                                  d.reference.delete()
+                              }
+                          }
+                  }
+              }
+
+              private fun receber(pessoa: String, texto: String) {
+                  conversas.getOrPut(pessoa) { mutableStateListOf() }.add(Mensagem(texto, false))
+                  if (aberta != pessoa) novas[pessoa] = true
+                  notificar(pessoa, texto)
+                  gravar()
               }
 
               private fun meuNome() = "$meuId|$apelido"
@@ -272,7 +375,6 @@ jobs:
 
               fun parar() {
                   limpar()
-                  app.stopService(Intent(app, ChatService::class.java))
               }
 
               private fun limpar() {
@@ -338,24 +440,36 @@ jobs:
                   override fun onPayloadReceived(id: String, payload: Payload) {
                       val bytes = payload.asBytes() ?: return
                       val pessoa = pendentes[id] ?: return
-                      conversas.getOrPut(pessoa) { mutableStateListOf() }
-                          .add(Mensagem(bytes.toString(Charsets.UTF_8), false))
-                      if (aberta != pessoa) novas[pessoa] = true
-                      notificar(pessoa, bytes.toString(Charsets.UTF_8))
-                      gravar()
+                      receber(pessoa, bytes.toString(Charsets.UTF_8))
                   }
 
                   override fun onPayloadTransferUpdate(id: String, update: PayloadTransferUpdate) = Unit
               }
 
               fun enviar(pessoa: String, texto: String) {
-                  val destino = online[pessoa] ?: return
+                  val destino = online[pessoa]
+                  if (destino == null) {
+                      enviarPelaInternet(pessoa, texto)
+                      return
+                  }
                   client.sendPayload(destino, Payload.fromBytes(texto.toByteArray(Charsets.UTF_8)))
                       .addOnSuccessListener {
                           conversas.getOrPut(pessoa) { mutableStateListOf() }.add(Mensagem(texto, true))
                           gravar()
                       }
                       .addOnFailureListener { aviso = "Mensagem não enviada." }
+              }
+
+              private fun enviarPelaInternet(pessoa: String, texto: String) {
+                  val para = uids[pessoa] ?: return
+                  val eu = auth.currentUser?.uid ?: return
+                  // Sem internet, o Firebase segura a mensagem e envia quando ela voltar.
+                  db.collection("mensagens").add(
+                      mapOf("de" to eu, "para" to para, "deNome" to meuId,
+                          "texto" to texto, "hora" to System.currentTimeMillis())
+                  ).addOnFailureListener { aviso = "Mensagem não enviada: ${it.message}" }
+                  conversas.getOrPut(pessoa) { mutableStateListOf() }.add(Mensagem(texto, true))
+                  gravar()
               }
 
               private fun notificar(pessoa: String, texto: String) {
@@ -373,6 +487,9 @@ jobs:
               override fun onStart() {
                   super.onStart()
                   vm.telaAberta = true
+                  if (vm.nomeSalvo && temPermissoes(this)) {
+                      ContextCompat.startForegroundService(this, Intent(this, ChatService::class.java))
+                  }
               }
 
               override fun onStop() {
@@ -486,12 +603,28 @@ jobs:
                   )
               }
 
+              if (vm.nomeSalvo) {
+                  var busca by remember { mutableStateOf("") }
+                  Row(Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                      OutlinedTextField(
+                          value = busca,
+                          onValueChange = { busca = it.take(20) },
+                          placeholder = { Text("Pesquisar nome") },
+                          singleLine = true,
+                          modifier = Modifier.weight(1f)
+                      )
+                      Spacer(Modifier.width(8.dp))
+                      Button(onClick = { vm.buscar(busca) }) { Text("Buscar") }
+                  }
+              }
+
               val pessoas = (vm.conversas.keys + vm.perto.keys).toSet().sortedBy { vm.nomes[it] }
               LazyColumn(Modifier.weight(1f)) {
                   items(pessoas) { id ->
                       val situacao = when (id) {
-                          in vm.online -> "online"
+                          in vm.online -> "Bluetooth"
                           in vm.perto -> "por perto"
+                          in vm.uids -> "internet"
                           else -> "fora de alcance"
                       }
                       Column(
@@ -517,7 +650,7 @@ jobs:
               var texto by remember(pessoa) { mutableStateOf("") }
               val lista = rememberLazyListState()
               val mensagens: List<Mensagem> = vm.conversas[pessoa] ?: emptyList()
-              val conectado = pessoa in vm.online
+              val conectado = pessoa in vm.online || pessoa in vm.uids
               BackHandler { vm.aberta = null }
               LaunchedEffect(mensagens.size) {
                   vm.novas.remove(pessoa)
@@ -528,9 +661,9 @@ jobs:
                   Row(verticalAlignment = Alignment.CenterVertically) {
                       TextButton(onClick = { vm.aberta = null }) { Text("Voltar") }
                       Text(vm.nomes[pessoa] ?: "?", fontSize = 18.sp, modifier = Modifier.weight(1f))
-                      if (conectado) Text("online", color = Color(0xFF2E7D32))
+                      if (pessoa in vm.online) Text("Bluetooth", color = Color(0xFF2E7D32))
                       else if (pessoa in vm.perto) Button(onClick = { vm.conectar(pessoa) }) { Text("Conectar") }
-                      else Text("fora de alcance", color = Color.Gray)
+                      else Text(if (conectado) "internet" else "fora de alcance", color = Color.Gray)
                   }
                   if (vm.aviso.isNotEmpty()) Text(vm.aviso, color = Color(0xFFB71C1C))
               }
